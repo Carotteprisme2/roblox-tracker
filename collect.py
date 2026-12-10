@@ -1,9 +1,11 @@
 import os
 import time
 import uuid
+from datetime import datetime, timezone
+
 import requests
 
-# --- Lecture des clés : variables d'environnement (GitHub) ou fichier .env (PC) ---
+# --- Clés : variables d'environnement (GitHub) ou fichier .env (PC) ---
 env = dict(os.environ)
 if os.path.exists(".env"):
     with open(".env", encoding="utf-8-sig") as f:
@@ -18,11 +20,16 @@ HEADERS = {
     "Content-Type": "application/json",
 }
 
-LIMIT = 100  # nombre de jeux à suivre
+TOP_LIMIT = 100     # jeux du top, collectés à chaque passage (15 min)
+EXTRA_LIMIT = 400   # autres jeux (petits, nouveautés...), collectés ~1 fois par heure
+
+# Collecte complète : environ 1 fois par heure, ou lancement manuel / sur PC
+now = datetime.now(timezone.utc)
+FULL_RUN = os.environ.get("GITHUB_EVENT_NAME") != "schedule" or now.minute < 15
+print("Mode :", "complet" if FULL_RUN else "top seulement")
 
 
 def get_with_retry(url, params=None, tries=4):
-    """GET avec nouvelles tentatives si Roblox répond 429 ou 5xx."""
     r = None
     for attempt in range(tries):
         r = requests.get(url, params=params, timeout=30)
@@ -34,8 +41,7 @@ def get_with_retry(url, params=None, tries=4):
 
 
 def fetch_batch(url, ids, skipped):
-    """Interroge Roblox pour une liste d'IDs. Si un 400 survient,
-    coupe la liste en deux pour isoler et ignorer l'ID fautif."""
+    """Si Roblox refuse un paquet (400), on le coupe en deux pour isoler l'ID fautif."""
     if not ids:
         return []
     r = get_with_retry(url, params={"universeIds": ",".join(str(u) for u in ids)})
@@ -51,17 +57,19 @@ def fetch_batch(url, ids, skipped):
     return []
 
 
-def discover(limit):
-    """Récupère le top des jeux par joueurs (API interne de Roblox, non documentée)."""
-    base = "https://apis.roblox.com/explore-api/v1"
-    common = {"sessionId": str(uuid.uuid4()), "device": "computer", "country": "all"}
+BASE = "https://apis.roblox.com/explore-api/v1"
+COMMON = {"sessionId": str(uuid.uuid4()), "device": "computer", "country": "all"}
+
+
+def read_sort(sort_id, max_pages):
     ids, cursor = [], None
-    while len(ids) < limit:
-        params = {**common, "sortId": "top-playing-now"}
+    for _ in range(max_pages):
+        params = {**COMMON, "sortId": sort_id}
         if cursor:
             params["cursor"] = cursor
-        r = get_with_retry(f"{base}/get-sort-content", params=params)
-        r.raise_for_status()
+        r = get_with_retry(f"{BASE}/get-sort-content", params=params)
+        if r.status_code != 200:
+            break
         d = r.json()
         for g in d.get("games", []):
             u = g.get("universeId")
@@ -70,13 +78,37 @@ def discover(limit):
         cursor = d.get("nextPageCursor")
         if not cursor:
             break
-    return ids[:limit]
+        time.sleep(0.3)
+    return ids
+
+
+def discover():
+    top = read_sort("top-playing-now", 10)[:TOP_LIMIT]
+    extra = []
+    if FULL_RUN:
+        r = get_with_retry(f"{BASE}/get-sorts", params=COMMON)
+        sorts = r.json().get("sorts", []) if r.status_code == 200 else []
+        for s in sorts:
+            sid = s.get("sortId")
+            if not sid or sid == "top-playing-now":
+                continue
+            try:
+                got = read_sort(sid, 4)
+            except Exception as e:
+                print("  liste ignorée", sid, e)
+                continue
+            new = [u for u in got if u not in top and u not in extra]
+            print(f"  liste {sid} : {len(got)} jeux, {len(new)} nouveaux")
+            extra += new
+            if len(extra) >= EXTRA_LIMIT:
+                break
+            time.sleep(0.3)
+    return top + extra[:EXTRA_LIMIT]
 
 
 def known_ids():
-    """Secours : les jeux déjà enregistrés dans ta base."""
     r = requests.get(
-        f"{SUPABASE_URL}/rest/v1/games?select=universe_id&limit=1000",
+        f"{SUPABASE_URL}/rest/v1/games?select=universe_id&limit=500",
         headers=HEADERS, timeout=30,
     )
     r.raise_for_status()
@@ -84,7 +116,7 @@ def known_ids():
 
 
 try:
-    universe_ids = discover(LIMIT)
+    universe_ids = discover()
     print("Découverte :", len(universe_ids), "jeux")
 except Exception as e:
     print("Découverte échouée :", e)
@@ -101,6 +133,7 @@ for i in range(0, len(universe_ids), 100):
     games += fetch_batch("https://games.roblox.com/v1/games", chunk, skipped)
     for v in fetch_batch("https://games.roblox.com/v1/games/votes", chunk, []):
         votes[v["id"]] = v
+    time.sleep(0.3)
 
 if skipped:
     print("IDs ignorés (refusés par Roblox) :", skipped)
@@ -115,10 +148,11 @@ for g in games:
         "universe_id": uid,
         "root_place_id": g.get("rootPlaceId"),
         "name": g["name"],
+        "creator_id": creator.get("id"),
         "creator_name": creator.get("name"),
         "creator_type": creator.get("type"),
         "genre": g.get("genre"),
-                "created_at": g.get("created"),
+        "created_at": g.get("created"),
         "updated_at": g.get("updated"),
         "description": g.get("description"),
         "max_players": g.get("maxPlayers"),
@@ -142,14 +176,14 @@ if not game_rows:
 r = requests.post(
     f"{SUPABASE_URL}/rest/v1/games?on_conflict=universe_id",
     headers={**HEADERS, "Prefer": "resolution=merge-duplicates"},
-    json=game_rows, timeout=60,
+    json=game_rows, timeout=90,
 )
 print("games    :", r.status_code, r.text[:200])
 r.raise_for_status()
 
 r = requests.post(
     f"{SUPABASE_URL}/rest/v1/snapshots",
-    headers=HEADERS, json=snap_rows, timeout=60,
+    headers=HEADERS, json=snap_rows, timeout=90,
 )
 print("snapshots:", r.status_code, r.text[:200])
 r.raise_for_status()
