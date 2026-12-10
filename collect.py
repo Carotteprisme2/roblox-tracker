@@ -118,8 +118,12 @@ for g in games:
         "creator_name": creator.get("name"),
         "creator_type": creator.get("type"),
         "genre": g.get("genre"),
-        "created_at": g.get("created"),
+                "created_at": g.get("created"),
         "updated_at": g.get("updated"),
+        "description": g.get("description"),
+        "max_players": g.get("maxPlayers"),
+        "price": g.get("price"),
+        "copying_allowed": g.get("copyingAllowed"),
     })
     v = votes.get(uid, {})
     snap_rows.append({
