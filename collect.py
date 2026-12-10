@@ -1,4 +1,5 @@
 import os
+import uuid
 import requests
 
 # --- Lecture des clés : variables d'environnement (GitHub) ou fichier .env (PC) ---
@@ -16,22 +17,68 @@ HEADERS = {
     "Content-Type": "application/json",
 }
 
-# --- Jeux à suivre (universeId) ---
-UNIVERSE_IDS = [1686885941, 383310974]
-ids = ",".join(str(u) for u in UNIVERSE_IDS)
+LIMIT = 100  # nombre de jeux à suivre
 
-# --- Lecture chez Roblox ---
-games = requests.get(f"https://games.roblox.com/v1/games?universeIds={ids}", timeout=30)
-games.raise_for_status()
-games = games.json()["data"]
 
-votes = requests.get(f"https://games.roblox.com/v1/games/votes?universeIds={ids}", timeout=30)
-votes.raise_for_status()
-votes = {v["id"]: v for v in votes.json()["data"]}
+def discover(limit):
+    """Récupère le top des jeux par joueurs (API interne de Roblox, non documentée)."""
+    base = "https://apis.roblox.com/explore-api/v1"
+    common = {"sessionId": str(uuid.uuid4()), "device": "computer", "country": "all"}
+    ids, cursor = [], None
+    while len(ids) < limit:
+        params = {**common, "sortId": "top-playing-now"}
+        if cursor:
+            params["cursor"] = cursor
+        r = requests.get(f"{base}/get-sort-content", params=params, timeout=30)
+        r.raise_for_status()
+        d = r.json()
+        for g in d.get("games", []):
+            u = g.get("universeId")
+            if u and u not in ids:
+                ids.append(u)
+        cursor = d.get("nextPageCursor")
+        if not cursor:
+            break
+    return ids[:limit]
+
+
+def known_ids():
+    """Secours : les jeux déjà enregistrés dans ta base."""
+    r = requests.get(
+        f"{SUPABASE_URL}/rest/v1/games?select=universe_id&limit=1000",
+        headers=HEADERS, timeout=30,
+    )
+    r.raise_for_status()
+    return [row["universe_id"] for row in r.json()]
+
+
+try:
+    universe_ids = discover(LIMIT)
+    print("Découverte :", len(universe_ids), "jeux")
+except Exception as e:
+    print("Découverte échouée :", e)
+    universe_ids = known_ids()
+    print("Secours :", len(universe_ids), "jeux déjà connus")
+
+if not universe_ids:
+    raise SystemExit("Aucun jeu à collecter")
+
+# --- Lecture chez Roblox, par paquets de 100 ---
+games, votes = [], {}
+for i in range(0, len(universe_ids), 100):
+    ids = ",".join(str(u) for u in universe_ids[i:i + 100])
+
+    r = requests.get(f"https://games.roblox.com/v1/games?universeIds={ids}", timeout=30)
+    r.raise_for_status()
+    games += r.json()["data"]
+
+    r = requests.get(f"https://games.roblox.com/v1/games/votes?universeIds={ids}", timeout=30)
+    r.raise_for_status()
+    for v in r.json()["data"]:
+        votes[v["id"]] = v
 
 # --- Préparation des lignes ---
-game_rows = []
-snap_rows = []
+game_rows, snap_rows = [], []
 for g in games:
     uid = g["id"]
     creator = g.get("creator") or {}
@@ -59,14 +106,15 @@ for g in games:
 r = requests.post(
     f"{SUPABASE_URL}/rest/v1/games?on_conflict=universe_id",
     headers={**HEADERS, "Prefer": "resolution=merge-duplicates"},
-    json=game_rows, timeout=30,
+    json=game_rows, timeout=60,
 )
 print("games    :", r.status_code, r.text[:200])
 r.raise_for_status()
 
 r = requests.post(
     f"{SUPABASE_URL}/rest/v1/snapshots",
-    headers=HEADERS, json=snap_rows, timeout=30,
+    headers=HEADERS, json=snap_rows, timeout=60,
 )
 print("snapshots:", r.status_code, r.text[:200])
 r.raise_for_status()
+print("OK :", len(snap_rows), "mesures enregistrées")
