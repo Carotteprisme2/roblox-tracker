@@ -1,4 +1,5 @@
 import os
+import time
 import uuid
 import requests
 
@@ -20,6 +21,36 @@ HEADERS = {
 LIMIT = 100  # nombre de jeux à suivre
 
 
+def get_with_retry(url, params=None, tries=4):
+    """GET avec nouvelles tentatives si Roblox répond 429 ou 5xx."""
+    r = None
+    for attempt in range(tries):
+        r = requests.get(url, params=params, timeout=30)
+        if r.status_code == 429 or r.status_code >= 500:
+            time.sleep(2 ** attempt * 2)
+            continue
+        return r
+    return r
+
+
+def fetch_batch(url, ids, skipped):
+    """Interroge Roblox pour une liste d'IDs. Si un 400 survient,
+    coupe la liste en deux pour isoler et ignorer l'ID fautif."""
+    if not ids:
+        return []
+    r = get_with_retry(url, params={"universeIds": ",".join(str(u) for u in ids)})
+    if r.status_code == 200:
+        return r.json()["data"]
+    if r.status_code == 400:
+        if len(ids) == 1:
+            skipped.append(ids[0])
+            return []
+        mid = len(ids) // 2
+        return fetch_batch(url, ids[:mid], skipped) + fetch_batch(url, ids[mid:], skipped)
+    r.raise_for_status()
+    return []
+
+
 def discover(limit):
     """Récupère le top des jeux par joueurs (API interne de Roblox, non documentée)."""
     base = "https://apis.roblox.com/explore-api/v1"
@@ -29,7 +60,7 @@ def discover(limit):
         params = {**common, "sortId": "top-playing-now"}
         if cursor:
             params["cursor"] = cursor
-        r = requests.get(f"{base}/get-sort-content", params=params, timeout=30)
+        r = get_with_retry(f"{base}/get-sort-content", params=params)
         r.raise_for_status()
         d = r.json()
         for g in d.get("games", []):
@@ -64,18 +95,16 @@ if not universe_ids:
     raise SystemExit("Aucun jeu à collecter")
 
 # --- Lecture chez Roblox, par paquets de 100 ---
-games, votes = [], {}
+games, votes, skipped = [], {}, []
 for i in range(0, len(universe_ids), 100):
-    ids = ",".join(str(u) for u in universe_ids[i:i + 100])
-
-    r = requests.get(f"https://games.roblox.com/v1/games?universeIds={ids}", timeout=30)
-    r.raise_for_status()
-    games += r.json()["data"]
-
-    r = requests.get(f"https://games.roblox.com/v1/games/votes?universeIds={ids}", timeout=30)
-    r.raise_for_status()
-    for v in r.json()["data"]:
+    chunk = universe_ids[i:i + 100]
+    games += fetch_batch("https://games.roblox.com/v1/games", chunk, skipped)
+    for v in fetch_batch("https://games.roblox.com/v1/games/votes", chunk, []):
         votes[v["id"]] = v
+
+if skipped:
+    print("IDs ignorés (refusés par Roblox) :", skipped)
+print("Stats récupérées pour", len(games), "jeux")
 
 # --- Préparation des lignes ---
 game_rows, snap_rows = [], []
@@ -101,6 +130,9 @@ for g in games:
         "likes": v.get("upVotes"),
         "dislikes": v.get("downVotes"),
     })
+
+if not game_rows:
+    raise SystemExit("Aucune donnée récupérée")
 
 # --- Écriture dans Supabase ---
 r = requests.post(
