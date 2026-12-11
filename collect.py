@@ -23,11 +23,10 @@ HEADERS = {
 TOP_LIMIT = 100     # jeux du top, collectés à chaque passage
 EXTRA_LIMIT = 400   # autres jeux (petits, nouveautés...), collectés ~1 fois par heure
 
-# Collecte complète : passage avant la minute 30 de l'heure, ou lancement manuel / sur PC
+# Collecte complète : passage avant la minute 30 de l'heure (un passage sur deux)
 now = datetime.now(timezone.utc)
-FULL_RUN = os.environ.get("GITHUB_EVENT_NAME") != "schedule" or now.minute < 30
+FULL_RUN = now.minute < 30
 print("Mode :", "complet" if FULL_RUN else "top seulement")
-
 
 def get_with_retry(url, params=None, tries=4):
     r = None
