@@ -23,10 +23,11 @@ HEADERS = {
 TOP_LIMIT = 100     # jeux du top, collectés à chaque passage
 EXTRA_LIMIT = 400   # autres jeux (petits, nouveautés...), collectés ~1 fois par heure
 
-# Collecte complète : passage avant la minute 30 de l'heure (un passage sur deux)
+# Collecte complète : passage avant la minute 30 de l'heure
 now = datetime.now(timezone.utc)
 FULL_RUN = now.minute < 30
 print("Mode :", "complet" if FULL_RUN else "top seulement")
+
 
 def get_with_retry(url, params=None, tries=4):
     r = None
@@ -58,6 +59,7 @@ def fetch_batch(url, ids, skipped):
 
 BASE = "https://apis.roblox.com/explore-api/v1"
 COMMON = {"sessionId": str(uuid.uuid4()), "device": "computer", "country": "all"}
+INFO = {}  # universeId -> maturité, lue dans les listes Découvrir
 
 
 def read_sort(sort_id, max_pages):
@@ -74,6 +76,11 @@ def read_sort(sort_id, max_pages):
             u = g.get("universeId")
             if u and u not in ids:
                 ids.append(u)
+            if u and g.get("contentMaturity") is not None:
+                INFO[u] = {
+                    "content_maturity": g.get("contentMaturity"),
+                    "min_age": g.get("minimumAge"),
+                }
         cursor = d.get("nextPageCursor")
         if not cursor:
             break
@@ -143,7 +150,7 @@ game_rows, snap_rows = [], []
 for g in games:
     uid = g["id"]
     creator = g.get("creator") or {}
-    game_rows.append({
+    row = {
         "universe_id": uid,
         "root_place_id": g.get("rootPlaceId"),
         "name": g["name"],
@@ -151,13 +158,20 @@ for g in games:
         "creator_name": creator.get("name"),
         "creator_type": creator.get("type"),
         "genre": g.get("genre"),
+        "genre_l1": g.get("genre_l1"),
+        "genre_l2": g.get("genre_l2"),
         "created_at": g.get("created"),
         "updated_at": g.get("updated"),
         "description": g.get("description"),
         "max_players": g.get("maxPlayers"),
         "price": g.get("price"),
         "copying_allowed": g.get("copyingAllowed"),
-    })
+    }
+    info = INFO.get(uid)
+    if info:
+        row["content_maturity"] = info["content_maturity"]
+        row["min_age"] = info["min_age"]
+    game_rows.append(row)
     v = votes.get(uid, {})
     snap_rows.append({
         "universe_id": uid,
@@ -172,13 +186,19 @@ if not game_rows:
     raise SystemExit("Aucune donnée récupérée")
 
 # --- Écriture dans Supabase ---
-r = requests.post(
-    f"{SUPABASE_URL}/rest/v1/games?on_conflict=universe_id",
-    headers={**HEADERS, "Prefer": "resolution=merge-duplicates"},
-    json=game_rows, timeout=90,
-)
-print("games    :", r.status_code, r.text[:200])
-r.raise_for_status()
+# Les lignes avec et sans maturité sont envoyées séparément, pour ne jamais écraser une valeur par du vide
+with_info = [x for x in game_rows if "content_maturity" in x]
+without_info = [x for x in game_rows if "content_maturity" not in x]
+for rows in (with_info, without_info):
+    if not rows:
+        continue
+    r = requests.post(
+        f"{SUPABASE_URL}/rest/v1/games?on_conflict=universe_id",
+        headers={**HEADERS, "Prefer": "resolution=merge-duplicates"},
+        json=rows, timeout=90,
+    )
+    print("games    :", r.status_code, r.text[:200])
+    r.raise_for_status()
 
 r = requests.post(
     f"{SUPABASE_URL}/rest/v1/snapshots",
