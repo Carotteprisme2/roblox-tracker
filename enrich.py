@@ -3,7 +3,7 @@ import time
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
-import requests
+import requests 
 
 env = dict(os.environ)
 if os.path.exists(".env"):
