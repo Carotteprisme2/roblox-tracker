@@ -20,13 +20,15 @@ HEADERS = {
     "Content-Type": "application/json",
 }
 
-TOP_LIMIT = 100     # jeux du top, collectés à chaque passage
-EXTRA_LIMIT = 400   # autres jeux (petits, nouveautés...), collectés ~1 fois par heure
+TOP_LIMIT = 100      # jeux du top, lus dans la liste "joueurs en ce moment"
+EXTRA_LIMIT = 400    # autres jeux (petits, nouveautés...), cherchés 1 fois par heure
+MAX_TRACKED = 600    # plafond de jeux mesurés à chaque passage
 
-# Collecte complète : passage avant la minute 30 de l'heure
+# Passage de 15 minutes. Le passage "complet" (découverte de nouveaux jeux
+# + résumé par jour) a lieu une fois par heure : minute UTC < 15.
 now = datetime.now(timezone.utc)
-FULL_RUN = now.minute < 30
-print("Mode :", "complet" if FULL_RUN else "top seulement")
+FULL_RUN = now.minute < 15
+print("Mode :", "complet (découverte)" if FULL_RUN else "rapide (jeux déjà suivis)")
 
 
 def get_with_retry(url, params=None, tries=4):
@@ -91,46 +93,57 @@ def read_sort(sort_id, max_pages):
 def discover():
     top = read_sort("top-playing-now", 10)[:TOP_LIMIT]
     extra = []
-    if FULL_RUN:
-        r = get_with_retry(f"{BASE}/get-sorts", params=COMMON)
-        sorts = r.json().get("sorts", []) if r.status_code == 200 else []
-        for s in sorts:
-            sid = s.get("sortId")
-            if not sid or sid == "top-playing-now":
-                continue
-            try:
-                got = read_sort(sid, 4)
-            except Exception as e:
-                print("  liste ignorée", sid, e)
-                continue
-            new = [u for u in got if u not in top and u not in extra]
-            print(f"  liste {sid} : {len(got)} jeux, {len(new)} nouveaux")
-            extra += new
-            if len(extra) >= EXTRA_LIMIT:
-                break
-            time.sleep(0.3)
+    r = get_with_retry(f"{BASE}/get-sorts", params=COMMON)
+    sorts = r.json().get("sorts", []) if r.status_code == 200 else []
+    for s in sorts:
+        sid = s.get("sortId")
+        if not sid or sid == "top-playing-now":
+            continue
+        try:
+            got = read_sort(sid, 4)
+        except Exception as e:
+            print("  liste ignorée", sid, e)
+            continue
+        new = [u for u in got if u not in top and u not in extra]
+        print(f"  liste {sid} : {len(got)} jeux, {len(new)} nouveaux")
+        extra += new
+        if len(extra) >= EXTRA_LIMIT:
+            break
+        time.sleep(0.3)
     return top + extra[:EXTRA_LIMIT]
 
 
-def known_ids():
+def tracked_ids():
+    """Jeux mesurés dans les dernières 24 h (vue tracked_ids dans Supabase)."""
     r = requests.get(
-        f"{SUPABASE_URL}/rest/v1/games?select=universe_id&limit=500",
+        f"{SUPABASE_URL}/rest/v1/tracked_ids?select=universe_id&limit=1000",
         headers=HEADERS, timeout=30,
     )
     r.raise_for_status()
     return [row["universe_id"] for row in r.json()]
 
 
+# --- Liste des jeux à mesurer ---
+tracked = []
 try:
-    universe_ids = discover()
-    print("Découverte :", len(universe_ids), "jeux")
+    tracked = tracked_ids()
+    print("Jeux déjà suivis :", len(tracked))
 except Exception as e:
-    print("Découverte échouée :", e)
-    universe_ids = known_ids()
-    print("Secours :", len(universe_ids), "jeux déjà connus")
+    print("Lecture des jeux suivis échouée :", e)
 
+found = []
+if FULL_RUN or not tracked:
+    try:
+        found = discover()
+        print("Découverte :", len(found), "jeux")
+    except Exception as e:
+        print("Découverte échouée :", e)
+
+# Les jeux découverts d'abord (le top passe en premier), puis les jeux déjà suivis
+universe_ids = list(dict.fromkeys(found + tracked))[:MAX_TRACKED]
 if not universe_ids:
     raise SystemExit("Aucun jeu à collecter")
+print("Jeux à mesurer :", len(universe_ids))
 
 # --- Lecture chez Roblox, par paquets de 100 ---
 games, votes, skipped = [], {}, []
@@ -158,52 +171,4 @@ for g in games:
         "creator_name": creator.get("name"),
         "creator_type": creator.get("type"),
         "genre": g.get("genre"),
-        "genre_l1": g.get("genre_l1"),
-        "genre_l2": g.get("genre_l2"),
-        "created_at": g.get("created"),
-        "updated_at": g.get("updated"),
-        "description": g.get("description"),
-        "max_players": g.get("maxPlayers"),
-        "price": g.get("price"),
-        "copying_allowed": g.get("copyingAllowed"),
-    }
-    info = INFO.get(uid)
-    if info:
-        row["content_maturity"] = info["content_maturity"]
-        row["min_age"] = info["min_age"]
-    game_rows.append(row)
-    v = votes.get(uid, {})
-    snap_rows.append({
-        "universe_id": uid,
-        "playing": g.get("playing"),
-        "visits": g.get("visits"),
-        "favorites": g.get("favoritedCount"),
-        "likes": v.get("upVotes"),
-        "dislikes": v.get("downVotes"),
-    })
-
-if not game_rows:
-    raise SystemExit("Aucune donnée récupérée")
-
-# --- Écriture dans Supabase ---
-# Les lignes avec et sans maturité sont envoyées séparément, pour ne jamais écraser une valeur par du vide
-with_info = [x for x in game_rows if "content_maturity" in x]
-without_info = [x for x in game_rows if "content_maturity" not in x]
-for rows in (with_info, without_info):
-    if not rows:
-        continue
-    r = requests.post(
-        f"{SUPABASE_URL}/rest/v1/games?on_conflict=universe_id",
-        headers={**HEADERS, "Prefer": "resolution=merge-duplicates"},
-        json=rows, timeout=90,
-    )
-    print("games    :", r.status_code, r.text[:200])
-    r.raise_for_status()
-
-r = requests.post(
-    f"{SUPABASE_URL}/rest/v1/snapshots",
-    headers=HEADERS, json=snap_rows, timeout=90,
-)
-print("snapshots:", r.status_code, r.text[:200])
-r.raise_for_status()
-print("OK :", len(snap_rows), "mesures enregistrées")
+        "genre_l1":
