@@ -171,4 +171,79 @@ for g in games:
         "creator_name": creator.get("name"),
         "creator_type": creator.get("type"),
         "genre": g.get("genre"),
-        "genre_l1":
+        "genre_l1": g.get("genre_l1"),
+        "genre_l2": g.get("genre_l2"),
+        "created_at": g.get("created"),
+        "updated_at": g.get("updated"),
+        "description": g.get("description"),
+        "max_players": g.get("maxPlayers"),
+        "price": g.get("price"),
+        "copying_allowed": g.get("copyingAllowed"),
+    }
+    info = INFO.get(uid)
+    if info:
+        row["content_maturity"] = info["content_maturity"]
+        row["min_age"] = info["min_age"]
+    game_rows.append(row)
+    v = votes.get(uid, {})
+    snap_rows.append({
+        "universe_id": uid,
+        "playing": g.get("playing"),
+        "visits": g.get("visits"),
+        "favorites": g.get("favoritedCount"),
+        "likes": v.get("upVotes"),
+        "dislikes": v.get("downVotes"),
+    })
+
+if not game_rows:
+    raise SystemExit("Aucune donnée récupérée")
+
+# --- Écriture dans Supabase ---
+# Les lignes avec et sans maturité sont envoyées séparément, pour ne jamais écraser une valeur par du vide
+with_info = [x for x in game_rows if "content_maturity" in x]
+without_info = [x for x in game_rows if "content_maturity" not in x]
+for rows in (with_info, without_info):
+    if not rows:
+        continue
+    r = requests.post(
+        f"{SUPABASE_URL}/rest/v1/games?on_conflict=universe_id",
+        headers={**HEADERS, "Prefer": "resolution=merge-duplicates"},
+        json=rows, timeout=90,
+    )
+    print("games    :", r.status_code, r.text[:200])
+    r.raise_for_status()
+
+r = requests.post(
+    f"{SUPABASE_URL}/rest/v1/snapshots",
+    headers=HEADERS, json=snap_rows, timeout=90,
+)
+print("snapshots:", r.status_code, r.text[:200])
+r.raise_for_status()
+print("OK :", len(snap_rows), "mesures enregistrées")
+
+# --- Total des joueurs de ce passage (une ligne toutes les 15 min) ---
+try:
+    values = [s["playing"] for s in snap_rows if s["playing"] is not None]
+    total, count = sum(values), len(values)
+    if count >= 0.9 * len(universe_ids):
+        r = requests.post(
+            f"{SUPABASE_URL}/rest/v1/totals",
+            headers=HEADERS,
+            json={"total_playing": total, "games_count": count}, timeout=30,
+        )
+        print("totals   :", r.status_code, "total", total, "sur", count, "jeux", r.text[:150])
+    else:
+        print(f"totals   : ignoré, seulement {count} jeux mesurés sur {len(universe_ids)} attendus")
+except Exception as e:
+    print("totals   : erreur (sans gravité) :", e)
+
+# --- Résumé par jour (une fois par heure) ---
+if FULL_RUN:
+    try:
+        r = requests.post(
+            f"{SUPABASE_URL}/rest/v1/rpc/rollup_daily",
+            headers=HEADERS, json={}, timeout=120,
+        )
+        print("résumé jour :", r.status_code, r.text[:150])
+    except Exception as e:
+        print("résumé jour : erreur (sans gravité) :", e)
