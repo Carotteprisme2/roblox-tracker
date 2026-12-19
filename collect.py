@@ -195,6 +195,13 @@ for g in games:
         "dislikes": v.get("downVotes"),
     })
 
+# Sécurité : un même jeu ne doit apparaître qu'une fois par envoi (sinon Supabase refuse tout le paquet)
+n_before = len(game_rows)
+game_rows = list({x["universe_id"]: x for x in game_rows}.values())
+snap_rows = list({x["universe_id"]: x for x in snap_rows}.values())
+if len(game_rows) != n_before:
+    print("Doublons retirés :", n_before - len(game_rows))
+
 if not game_rows:
     raise SystemExit("Aucune donnée récupérée")
 
@@ -247,3 +254,4 @@ if FULL_RUN:
         print("résumé jour :", r.status_code, r.text[:150])
     except Exception as e:
         print("résumé jour : erreur (sans gravité) :", e)
+        
