@@ -1,4 +1,5 @@
 import os
+import random
 import time
 import uuid
 from datetime import datetime, timezone
@@ -31,12 +32,13 @@ FULL_RUN = now.minute < 15
 print("Mode :", "complet (découverte)" if FULL_RUN else "rapide (jeux déjà suivis)")
 
 
-def get_with_retry(url, params=None, tries=4):
+def get_with_retry(url, params=None, tries=5):
     r = None
     for attempt in range(tries):
         r = requests.get(url, params=params, timeout=30)
         if r.status_code == 429 or r.status_code >= 500:
-            time.sleep(2 ** attempt * 2)
+            if attempt < tries - 1:
+                time.sleep(min(2 ** attempt * 5, 40))  # 5, 10, 20, 40 secondes
             continue
         return r
     return r
@@ -53,8 +55,12 @@ def fetch_batch(url, ids, skipped):
         if len(ids) == 1:
             skipped.append(ids[0])
             return []
+        time.sleep(1)
         mid = len(ids) // 2
         return fetch_batch(url, ids[:mid], skipped) + fetch_batch(url, ids[mid:], skipped)
+    if r.status_code == 429:
+        print("Roblox limite les demandes : paquet de", len(ids), "jeux reporté au prochain passage")
+        return []
     r.raise_for_status()
     return []
 
@@ -163,7 +169,12 @@ except Exception as e:
 
 # Les jeux découverts d'abord (le top passe en premier), puis les jeux déjà suivis,
 # puis les jeux connus qui ne sont plus suivis, tant qu'il reste de la place
-universe_ids = list(dict.fromkeys(found + tracked + known))[:MAX_TRACKED]
+current = list(dict.fromkeys(found + tracked))
+seen = set(current)
+missing = [u for u in known if u not in seen]
+# Reprise en douceur : 100 jeux perdus au maximum par passage, tirés au hasard
+back = random.sample(missing, min(100, len(missing)))
+universe_ids = (current + back)[:MAX_TRACKED]
 if not universe_ids:
     raise SystemExit("Aucun jeu à collecter")
 print("Jeux à mesurer :", len(universe_ids))
@@ -175,7 +186,7 @@ for i in range(0, len(universe_ids), 100):
     games += fetch_batch("https://games.roblox.com/v1/games", chunk, skipped)
     for v in fetch_batch("https://games.roblox.com/v1/games/votes", chunk, []):
         votes[v["id"]] = v
-    time.sleep(0.3)
+    time.sleep(2)
 
 if skipped:
     print("IDs ignorés (refusés par Roblox) :", skipped)
