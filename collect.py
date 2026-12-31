@@ -22,7 +22,7 @@ HEADERS = {
 
 TOP_LIMIT = 100      # jeux du top, lus dans la liste "joueurs en ce moment"
 EXTRA_LIMIT = 400    # autres jeux (petits, nouveautés...), cherchés 1 fois par heure
-MAX_TRACKED = 600    # plafond de jeux mesurés à chaque passage
+MAX_TRACKED = 800    # plafond de jeux mesurés à chaque passage
 
 # Passage de 15 minutes. Le passage "complet" (découverte de nouveaux jeux
 # + résumé par jour) a lieu une fois par heure : minute UTC < 15.
@@ -123,6 +123,21 @@ def tracked_ids():
     return [row["universe_id"] for row in r.json()]
 
 
+def known_ids():
+    """Tous les jeux déjà enregistrés : permet de reprendre ceux perdus après une panne."""
+    ids = []
+    while True:
+        r = requests.get(
+            f"{SUPABASE_URL}/rest/v1/games?select=universe_id&order=universe_id&limit=1000&offset={len(ids)}",
+            headers=HEADERS, timeout=30,
+        )
+        r.raise_for_status()
+        rows = r.json()
+        ids += [row["universe_id"] for row in rows]
+        if len(rows) < 1000:
+            return ids
+
+
 # --- Liste des jeux à mesurer ---
 tracked = []
 try:
@@ -139,8 +154,16 @@ if FULL_RUN or not tracked:
     except Exception as e:
         print("Découverte échouée :", e)
 
-# Les jeux découverts d'abord (le top passe en premier), puis les jeux déjà suivis
-universe_ids = list(dict.fromkeys(found + tracked))[:MAX_TRACKED]
+known = []
+try:
+    known = known_ids()
+    print("Jeux connus dans la base :", len(known))
+except Exception as e:
+    print("Lecture des jeux connus échouée :", e)
+
+# Les jeux découverts d'abord (le top passe en premier), puis les jeux déjà suivis,
+# puis les jeux connus qui ne sont plus suivis, tant qu'il reste de la place
+universe_ids = list(dict.fromkeys(found + tracked + known))[:MAX_TRACKED]
 if not universe_ids:
     raise SystemExit("Aucun jeu à collecter")
 print("Jeux à mesurer :", len(universe_ids))
